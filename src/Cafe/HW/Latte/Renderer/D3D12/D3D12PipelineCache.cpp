@@ -452,6 +452,11 @@ struct D3D12PipelineCompileJob
 		desc.GS = toBytecode(gsBytecode);
 		desc.PS = toBytecode(psBytecode);
 		CreatePipeline();
+		// The driver and disk cache no longer reference the description after CreatePipeline returns. Release these
+		// copies before SaveIfDue serializes the driver cache, and before waking a draw that can queue more work.
+		vsBytecode = {};
+		gsBytecode = {};
+		psBytecode = {};
 		info->isReady.store(true, std::memory_order_release);
 		if (finishedCounter)
 			++*finishedCounter;
@@ -463,6 +468,7 @@ struct D3D12PipelineCompileJob
 	std::vector<uint8> SerializeRecord() const
 	{
 		std::vector<uint8> out;
+		out.reserve(1024 + gsBytecode.size()); // fixed state plus optional inline RECT GS; avoid repeated growth on the draw thread
 		auto put = [&out](const void* data, size_t size) { out.insert(out.end(), (const uint8*)data, (const uint8*)data + size); };
 		put(&kRecordVersion, sizeof(kRecordVersion));
 		for (const ShaderRef* ref : { &vsRef, &gsRef, &psRef })
@@ -736,17 +742,17 @@ public:
 	};
 	uint32 GetSession() const { return m_session; }
 	bool HasUsageHistory() const { return m_usageHistoryFound; }
-	Usage GetUsage(const std::vector<uint8>& record) const
+	Usage GetUsage(uint64 recordHash) const
 	{
-		const auto it = m_usage.find(_Hash(record));
+		const auto it = m_usage.find(recordHash);
 		// no entry: recorded before usage was tracked, or new; counts as used now so it gets the full grace period
 		return it != m_usage.end() ? it->second : Usage{ m_session, 0 };
 	}
 
 	// GPU thread: a draw used this pipeline
-	void MarkUsed(const std::vector<uint8>& record)
+	void MarkUsed(uint64 recordHash)
 	{
-		Usage& usage = m_usage[_Hash(record)];
+		Usage& usage = m_usage[recordHash];
 		if (usage.lastSession == m_session)
 			return;
 		usage.lastSession = m_session;
@@ -773,29 +779,28 @@ public:
 		std::ofstream(_UsagePath(), std::ios::binary | std::ios::trunc).write((const char*)data.data(), (std::streamsize)data.size());
 	}
 
-	bool IsStartup(const std::vector<uint8>& record) const { return m_startup.count(_Hash(record)) != 0; }
+	bool IsStartup(uint64 recordHash) const { return m_startup.count(recordHash) != 0; }
 	size_t GetStartupCount() const { return m_startup.size(); }
 
-	void MarkStartup(const std::vector<uint8>& record)
+	void MarkStartup(uint64 h)
 	{
 		std::lock_guard lock(m_mutex);
-		const uint64 h = _Hash(record);
 		if (!m_startup.insert(h).second)
 			return;
 		std::ofstream file(_StartupPath(), std::ios::binary | std::ios::app);
 		file.write((const char*)&h, sizeof(h));
 	}
 
-	bool IsKnown(const std::vector<uint8>& record)
+	bool IsKnown(uint64 recordHash)
 	{
 		std::lock_guard lock(m_mutex);
-		return m_known.count(_Hash(record)) != 0;
+		return m_known.count(recordHash) != 0;
 	}
 
-	void Add(const std::vector<uint8>& record)
+	void Add(const std::vector<uint8>& record, uint64 recordHash)
 	{
 		std::lock_guard lock(m_mutex);
-		if (!m_known.insert(_Hash(record)).second)
+		if (!m_known.insert(recordHash).second)
 			return;
 		std::error_code ec;
 		if (!m_headerValid)
@@ -816,7 +821,7 @@ public:
 			m_validSize += sizeof(size) + size;
 		// also usable by a level that loads again in this session (records are only added on the GPU thread, which is
 		// also the only reader of m_records)
-		m_index.emplace(_Hash(record), (uint32)m_records.size());
+		m_index.emplace(recordHash, (uint32)m_records.size());
 		m_records.push_back(record);
 	}
 
@@ -914,17 +919,29 @@ public:
 		return queue;
 	}
 
-	// urgent jobs (a draw is waiting for the pipeline) go ahead of the speculative preload jobs
-	void Push(std::unique_ptr<D3D12PipelineCompileJob> job, bool urgent = false)
+	enum class Priority : uint8
+	{
+		Background,
+		Scene,
+		Draw,
+	};
+
+	// Draw-demand jobs preempt scene and background prewarms. Scene jobs still go ahead of the general background set.
+	void Push(std::unique_ptr<D3D12PipelineCompileJob> job, Priority priority = Priority::Background)
 	{
 		std::lock_guard lock(m_mutex);
-		if (urgent)
+		if (priority == Priority::Draw)
 		{
-			m_jobs.push_front({ std::move(job), true });
-			m_urgentJobs++;
+			m_jobs.push_front({ std::move(job), priority });
+			m_drawJobs++;
+		}
+		else if (priority == Priority::Scene)
+		{
+			const auto firstBackground = std::find_if(m_jobs.begin(), m_jobs.end(), [](const QueuedJob& queued) { return queued.priority == Priority::Background; });
+			m_jobs.insert(firstBackground, { std::move(job), priority });
 		}
 		else
-			m_jobs.push_back({ std::move(job), false });
+			m_jobs.push_back({ std::move(job), priority });
 		m_jobAvailable.notify_one();
 	}
 
@@ -976,16 +993,16 @@ private:
 			m_busyThreads++;
 			lock.unlock();
 			// a draw waits for this one: compete with the emulation threads instead of yielding to them
-			if (queued.urgent)
+			if (queued.priority == Priority::Draw)
 				SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 			queued.job->Run();
 			queued.job.reset();
-			if (queued.urgent)
+			if (queued.priority == Priority::Draw)
 				SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 			lock.lock();
 			m_busyThreads--;
-			if (queued.urgent)
-				m_urgentJobs--;
+			if (queued.priority == Priority::Draw)
+				m_drawJobs--;
 			m_jobFinished.notify_all();
 			m_jobAvailable.notify_all(); // preloads held back for an urgent job may start now
 		}
@@ -995,7 +1012,7 @@ private:
 	{
 		// preloads wait while a pipeline a draw needs is queued or being created, so it gets the driver and the cores
 		// (opening BOTW's Sheikah Slate abilities could freeze for seconds behind a long preload queue)
-		if (!m_jobs.front().urgent && m_urgentJobs > 0)
+		if (m_jobs.front().priority != Priority::Draw && m_drawJobs > 0)
 			return false;
 		const int pressure = LatteTC_GetMemoryPressure();
 		const uint32 maxBusy = pressure >= 2 ? 1 : (pressure == 1 ? 2 : 0xFFFFFFFF);
@@ -1008,10 +1025,10 @@ private:
 	struct QueuedJob
 	{
 		std::unique_ptr<D3D12PipelineCompileJob> job;
-		bool urgent;
+		Priority priority;
 	};
 	std::deque<QueuedJob> m_jobs;
-	uint32 m_urgentJobs = 0; // queued or being created
+	uint32 m_drawJobs = 0; // queued or being created
 	std::vector<HANDLE> m_threads;
 	uint32 m_busyThreads = 0;
 	bool m_stop = false;
@@ -1022,10 +1039,8 @@ private:
 // rectsEmulationGS_generate() in the Vulkan backend, except that every pixel shader input is passed through: under D3D12
 // the vertex shader declares all of them (LatteDecompilerOptions::declareAllPSInputs) and the signatures of all stages
 // have to match
-static RendererShaderD3D12* _GenerateRectEmulationGS(D3D12Renderer* renderer, LatteDecompilerShader* vertexShader, const LatteContextRegister& latteRegister)
+static std::string _GenerateRectEmulationGSSource()
 {
-	(void)vertexShader;
-	(void)latteRegister;
 	LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
 	std::vector<uint32> semantics;
 	std::string gsSrc;
@@ -1085,7 +1100,7 @@ static RendererShaderD3D12* _GenerateRectEmulationGS(D3D12Renderer* renderer, La
 	gsSrc.append("} else {\r\n");
 	emitVertices(0, 1, 2, 3, "C");
 	gsSrc.append("}\r\n}\r\n");
-	return renderer->CreateInternalShader(RendererShader::ShaderType::kGeometry, gsSrc);
+	return gsSrc;
 }
 
 static D3D_PRIMITIVE_TOPOLOGY _GetTopology(Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE mode, D3D12_PRIMITIVE_TOPOLOGY_TYPE& typeOut, bool& isStripOut)
@@ -1133,6 +1148,7 @@ D3D12PipelineCache::D3D12PipelineCache(D3D12Renderer* renderer)
 	: m_renderer(renderer)
 {
 	m_compileQueue = D3D12PipelineCompileQueue::Create();
+	m_sceneFinished = std::make_shared<std::atomic<uint32>>(0);
 	g_fscOpenFileObserver = &D3D12PipelineCache::OnGameFileOpened;
 }
 
@@ -1183,32 +1199,55 @@ void D3D12PipelineCache::OpenDiskCaches(uint64 titleId)
 		m_recordFile = std::make_unique<D3D12PipelineRecordFile>(ActiveSettings::GetCachePath("shaderCache/transferable/{:016x}_d3d12pipelines.bin", titleId));
 }
 
-bool D3D12PipelineCache::ResolveRecordedShaders(D3D12PipelineCompileJob& job)
+D3D12PipelineCache::ResolveResult D3D12PipelineCache::ResolveRecordedShaders(D3D12PipelineCompileJob& job, bool waitForShaders)
 {
 	using Ref = D3D12PipelineCompileJob::ShaderRef;
-	auto resolve = [](const Ref& ref, LatteDecompilerShader* (*find)(uint64, uint64), std::vector<uint8>& bytecode) {
+	auto resolve = [waitForShaders](const Ref& ref, LatteDecompilerShader* (*find)(uint64, uint64), std::vector<uint8>& bytecode) -> ResolveResult {
 		if (ref.kind != Ref::kGameShader)
-			return true; // none, or the inline bytecode was restored from the record
+			return ResolveResult::Ready; // none, or the inline bytecode was restored from the record
 		LatteDecompilerShader* shader = find(ref.baseHash, ref.auxHash);
 		auto* hostShader = shader ? static_cast<RendererShaderD3D12*>(shader->shader) : nullptr;
 		if (!hostShader)
-			return false;
-		hostShader->PreponeCompilation(true);
+			return ResolveResult::Missing;
+		if (!hostShader->IsCompiled())
+		{
+			hostShader->Prioritize();
+			if (!waitForShaders)
+				return ResolveResult::Retry;
+			hostShader->PreponeCompilation(true);
+		}
 		if (!hostShader->IsValid())
-			return false;
+			return ResolveResult::Missing;
 		const D3D12_SHADER_BYTECODE bc = hostShader->GetBytecode();
 		bytecode.assign((const uint8*)bc.pShaderBytecode, (const uint8*)bc.pShaderBytecode + bc.BytecodeLength);
-		return true;
+		return ResolveResult::Ready;
 	};
-	if (!resolve(job.vsRef, LatteSHRC_FindVertexShader, job.vsBytecode) ||
-		!resolve(job.gsRef, LatteSHRC_FindGeometryShader, job.gsBytecode) ||
-		!resolve(job.psRef, LatteSHRC_FindPixelShader, job.psBytecode))
-		return false;
+	struct ResolveRequest
+	{
+		const Ref* ref;
+		LatteDecompilerShader* (*find)(uint64, uint64);
+		std::vector<uint8>* bytecode;
+	};
+	const ResolveRequest requests[] = {
+		{ &job.vsRef, LatteSHRC_FindVertexShader, &job.vsBytecode },
+		{ &job.gsRef, LatteSHRC_FindGeometryShader, &job.gsBytecode },
+		{ &job.psRef, LatteSHRC_FindPixelShader, &job.psBytecode },
+	};
+	bool retry = false;
+	for (const auto& request : requests)
+	{
+		const ResolveResult result = resolve(*request.ref, request.find, *request.bytecode);
+		if (result == ResolveResult::Missing)
+			return ResolveResult::Missing;
+		retry |= result == ResolveResult::Retry;
+	}
+	if (retry)
+		return ResolveResult::Retry;
 	job.vsHash = job.vsRef.baseHash;
 	job.psHash = job.psRef.baseHash;
 	job.device = m_renderer->GetDevice();
 	job.rootSignature = m_renderer->GetRootSignature();
-	return true;
+	return ResolveResult::Ready;
 }
 
 uint32 D3D12PipelineCache::BeginPreload(uint64 titleId, bool startupOnly)
@@ -1225,12 +1264,15 @@ uint32 D3D12PipelineCache::BeginPreload(uint64 titleId, bool startupOnly)
 	// creates it, which counts as a use again)
 	constexpr uint32 kSkipAfterSessions = 20;
 	const uint32 session = m_recordFile->GetSession();
+	std::vector<uint64> recordHashes(records.size());
+	for (uint32 i = 0; i < (uint32)records.size(); i++)
+		recordHashes[i] = D3D12PipelineRecordFile::Hash(records[i]);
 	std::vector<D3D12PipelineRecordFile::Usage> usage(records.size());
 	std::vector<bool> stale(records.size(), false);
 	uint32 staleCount = 0;
 	for (uint32 i = 0; i < (uint32)records.size(); i++)
 	{
-		usage[i] = m_recordFile->GetUsage(records[i]);
+		usage[i] = m_recordFile->GetUsage(recordHashes[i]);
 		stale[i] = session - usage[i].lastSession >= kSkipAfterSessions;
 		staleCount += stale[i] ? 1 : 0;
 	}
@@ -1245,12 +1287,12 @@ uint32 D3D12PipelineCache::BeginPreload(uint64 titleId, bool startupOnly)
 		constexpr uint32 kFallbackStartupCount = 400;
 		const bool haveStartup = m_recordFile->GetStartupCount() > 0;
 		for (uint32 i = 0; i < (uint32)records.size(); i++)
-			if (!stale[i] && (haveStartup ? m_recordFile->IsStartup(records[i]) : i < kFallbackStartupCount))
+			if (!stale[i] && (haveStartup ? m_recordFile->IsStartup(recordHashes[i]) : i < kFallbackStartupCount))
 				m_preload.order.push_back(i);
 		std::stable_sort(m_preload.order.begin(), m_preload.order.end(), byUse);
 		m_preload.limit = m_preload.order.size();
 		for (uint32 i = 0; i < (uint32)records.size(); i++)
-			if (!stale[i] && (haveStartup ? !m_recordFile->IsStartup(records[i]) : i >= kFallbackStartupCount))
+			if (!stale[i] && (haveStartup ? !m_recordFile->IsStartup(recordHashes[i]) : i >= kFallbackStartupCount))
 				m_preload.order.push_back(i);
 		std::stable_sort(m_preload.order.begin() + m_preload.limit, m_preload.order.end(), byUse);
 		cemuLog_log(LogType::Force, "D3D12: Quick start: creating {} of {} recorded pipelines on the loading screen{}", m_preload.limit, records.size(), haveStartup ? "" : " (no startup set yet, using the oldest)");
@@ -1272,21 +1314,23 @@ bool D3D12PipelineCache::UpdatePreload(uint32& finishedCount, bool blocking)
 	const std::vector<std::vector<uint8>>& records = m_recordFile ? m_recordFile->GetRecords() : s_noRecords;
 	// keep the compile threads busy, but don't queue everything at once: every job holds copies of its bytecode. In the
 	// background (once per game frame) keep it to two at a time, so the emulator keeps its CPU cores (menus would stutter
-	// otherwise) and a pipeline a draw waits for isn't stuck behind preloads
-	const uint32 kMaxInFlight = blocking ? 32 : 2;
+	// otherwise) and a pipeline a draw waits for isn't stuck behind preloads. Limit queued bytecode too when the loading
+	// screen approaches the Xbox's 5 GB budget; _MayStartJob already limits the number being compiled by the driver
+	const int pressure = LatteTC_GetMemoryPressure();
+	const uint32 maxInFlight = blocking ? (pressure >= 2 ? 2 : (pressure == 1 ? 8 : 32)) : 2;
 	if (!blocking)
 	{
 		// #671: the background preload filled memory, pressure released it again, and so on for the whole session (Xbox,
 		// BOTW). Wait a minute after pressure ends, and after the third time give up for this session
 		const auto now = std::chrono::steady_clock::now();
-		const bool pressure = LatteTC_GetMemoryPressure() >= 1;
-		if (pressure && !m_preload.underPressure && ++m_preload.pressureEvents >= 3)
+		const bool underPressure = pressure >= 1;
+		if (underPressure && !m_preload.underPressure && ++m_preload.pressureEvents >= 3)
 		{
 			cemuLog_log(LogType::Force, "D3D12: Quick start: background preload stopped for this session, memory stays high ({} of {} pipelines done)", m_preload.next, m_preload.limit);
 			m_preload.next = m_preload.limit;
 		}
-		m_preload.underPressure = pressure;
-		if (pressure)
+		m_preload.underPressure = underPressure;
+		if (underPressure)
 			m_preload.resumeAt = now + std::chrono::seconds(60);
 		if (m_preload.next < m_preload.limit && now < m_preload.resumeAt)
 		{
@@ -1295,11 +1339,19 @@ bool D3D12PipelineCache::UpdatePreload(uint32& finishedCount, bool blocking)
 		}
 	}
 	const auto sliceEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(blocking ? 20 : 2);
-	while (m_preload.next < m_preload.limit && m_preload.submitted - *m_preload.finished < kMaxInFlight && std::chrono::steady_clock::now() < sliceEnd)
+	while (m_preload.next < m_preload.limit && m_preload.submitted - *m_preload.finished < maxInFlight && std::chrono::steady_clock::now() < sliceEnd)
 	{
 		auto job = std::make_unique<D3D12PipelineCompileJob>();
-		const bool usable = job->DeserializeRecord(records[m_preload.order[m_preload.next++]]) && ResolveRecordedShaders(*job);
-		if (!usable)
+		const bool deserialized = job->DeserializeRecord(records[m_preload.order[m_preload.next++]]);
+		const ResolveResult resolved = deserialized ? ResolveRecordedShaders(*job, blocking) : ResolveResult::Missing;
+		if (resolved == ResolveResult::Retry)
+		{
+			// Background prewarm runs on the GPU thread. The shader was prioritized; retry this record on a later frame
+			// instead of compiling or waiting for it here.
+			m_preload.next--;
+			break;
+		}
+		if (resolved != ResolveResult::Ready)
 		{
 			m_preload.skipped++;
 			continue;
@@ -1379,15 +1431,26 @@ void D3D12PipelineCache::TickScenePreload()
 	if (m_sceneNext >= m_sceneOrder.size())
 		return;
 	const auto& records = m_recordFile->GetRecords();
+	const int pressure = LatteTC_GetMemoryPressure();
+	const uint32 maxInFlight = pressure >= 2 ? 2 : (pressure == 1 ? 4 : 8); // enough to keep all permitted PSO workers busy
 	const auto sliceEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
-	while (m_sceneNext < m_sceneOrder.size() && std::chrono::steady_clock::now() < sliceEnd)
+	while (m_sceneNext < m_sceneOrder.size() && m_sceneSubmitted - *m_sceneFinished < maxInFlight && std::chrono::steady_clock::now() < sliceEnd)
 	{
 		auto job = std::make_unique<D3D12PipelineCompileJob>();
-		if (!job->DeserializeRecord(records[m_sceneOrder[m_sceneNext++]]) || !ResolveRecordedShaders(*job))
+		const bool deserialized = job->DeserializeRecord(records[m_sceneOrder[m_sceneNext++]]);
+		const ResolveResult resolved = deserialized ? ResolveRecordedShaders(*job, false) : ResolveResult::Missing;
+		if (resolved == ResolveResult::Retry)
+		{
+			m_sceneNext--;
+			break; // prioritized above; retry next frame without blocking the render thread
+		}
+		if (resolved != ResolveResult::Ready)
 			continue;
 		job->info = std::make_shared<D3D12PipelineInfo>();
 		job->diskCache = m_diskCache;
-		m_compileQueue->Push(std::move(job), true);
+		job->finishedCounter = m_sceneFinished;
+		m_sceneSubmitted++;
+		m_compileQueue->Push(std::move(job), D3D12PipelineCompileQueue::Priority::Scene);
 	}
 	if (m_sceneNext >= m_sceneOrder.size())
 		cemuLog_log(LogType::Force, "D3D12: Level load: all {} pipelines queued", m_sceneOrder.size());
@@ -1445,6 +1508,7 @@ void D3D12PipelineCache::Clear()
 	for (auto& it : m_internalPipelines)
 		m_renderer->ReleaseObjectDeferred(it.second);
 	m_internalPipelines.clear();
+	m_rectEmulationShaders.clear();
 }
 
 // Depth bias as baked into a pipeline: the constant offset in whole depth units (D3D12 takes an integer), the slope
@@ -1697,13 +1761,14 @@ D3D12PipelineInfo* D3D12PipelineCache::GetOrCreate(const LatteFetchShader* fetch
 	if (m_recordFile)
 	{
 		const std::vector<uint8> record = job->SerializeRecord();
-		recordedBefore = m_recordFile->IsKnown(record);
-		m_recordFile->Add(record);
-		m_recordFile->MarkUsed(record);
+		const uint64 recordHash = D3D12PipelineRecordFile::Hash(record);
+		recordedBefore = m_recordFile->IsKnown(recordHash);
+		m_recordFile->Add(record, recordHash);
+		m_recordFile->MarkUsed(recordHash);
 		if (m_scene)
-			m_recordFile->TagScene(m_scene, D3D12PipelineRecordFile::Hash(record));
+			m_recordFile->TagScene(m_scene, recordHash);
 		if (std::chrono::steady_clock::now() < m_startupWindowEnd)
-			m_recordFile->MarkStartup(record);
+			m_recordFile->MarkStartup(recordHash);
 	}
 	// pipelines of earlier sessions come from the driver cache in a few ms, only count the ones the driver compiles
 	job->countAsNew = true;
@@ -1714,7 +1779,7 @@ D3D12PipelineInfo* D3D12PipelineCache::GetOrCreate(const LatteFetchShader* fetch
 		// after a while so a pathological compile (minutes on Intel) can't freeze the game.
 		// The waits share a budget of 2 s per 4 s: the Xbox's driver takes ~2.5 s per pipeline, and with many new ones
 		// (a graphic pack, a game update) each draw waiting 2 s froze the game for minutes
-		m_compileQueue->Push(std::move(job), true);
+		m_compileQueue->Push(std::move(job), D3D12PipelineCompileQueue::Priority::Draw);
 		const auto now = std::chrono::steady_clock::now();
 		if (now - m_waitWindowStart >= std::chrono::seconds(4))
 		{
@@ -1789,12 +1854,20 @@ bool D3D12PipelineCache::PreparePipeline(const LatteFetchShader* fetchShader, La
 
 	const auto primitiveMode = lcr.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE();
 	const bool isPrimitiveRect = primitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::RECTS;
-	if (isPrimitiveRect && !gsHost)
+	const bool usesRectEmulationGS = isPrimitiveRect && !gsHost;
+	if (usesRectEmulationGS)
 	{
-		info->rectEmulationGS.reset(_GenerateRectEmulationGS(m_renderer, vertexShader, lcr));
-		if (!info->rectEmulationGS->IsValid())
+		// The source depends only on the PS-input table, not on the rest of the fixed-function PSO. Reuse the compiled
+		// shader across blend/depth/rasterizer variants instead of running glslang, SPIRV-Cross and FXC/DXC for each one.
+		auto [it, inserted] = m_rectEmulationShaders.try_emplace(_GenerateRectEmulationGSSource());
+		if (inserted)
+			it->second.reset(m_renderer->CreateInternalShader(RendererShader::ShaderType::kGeometry, it->first));
+		if (!it->second->IsValid())
+		{
+			m_rectEmulationShaders.erase(it); // preserve the old behavior of retrying a failed generated shader
 			return false;
-		gsHost = info->rectEmulationGS.get();
+		}
+		gsHost = it->second.get();
 	}
 
 	// the job owns copies of everything the description points to (see D3D12PipelineCompileJob::Run)
@@ -1811,7 +1884,7 @@ bool D3D12PipelineCache::PreparePipeline(const LatteFetchShader* fetchShader, La
 		copyBytecode(gsHost, job.gsBytecode);
 	using Ref = D3D12PipelineCompileJob::ShaderRef;
 	job.vsRef = { Ref::kGameShader, vertexShader->baseHash, vertexShader->auxHash };
-	if (info->rectEmulationGS)
+	if (usesRectEmulationGS)
 		job.gsRef.kind = Ref::kInline;
 	else if (geometryShader)
 		job.gsRef = { Ref::kGameShader, geometryShader->baseHash, geometryShader->auxHash };

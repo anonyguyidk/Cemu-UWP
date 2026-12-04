@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <unordered_map>
 
 class D3D12Renderer;
@@ -25,7 +26,6 @@ struct D3D12PipelineInfo
 	bool blendConstantAlphaOnly = false; // only CONSTANT_ALPHA factors are used, replicate alpha into RGB
 	bool usesStencil = false;
 	uint32 stencilRef = 0;
-	std::unique_ptr<RendererShaderD3D12> rectEmulationGS; // generated geometry shader for RECTS primitives
 	std::atomic<bool> isReady{ false }; // false while the PSO is still being created on a compile thread
 	bool isValid() const { return isReady.load(std::memory_order_acquire) && pso != nullptr; }
 };
@@ -91,7 +91,13 @@ private:
 	D3D12PipelineInfo* FindSubstitute(uint64 substituteKey);
 	std::shared_ptr<D3D12PipelineCompileQueue> m_compileQueue;
 	void OpenDiskCaches(uint64 titleId);
-	bool ResolveRecordedShaders(D3D12PipelineCompileJob& job);
+	enum class ResolveResult : uint8
+	{
+		Ready,
+		Retry,
+		Missing,
+	};
+	ResolveResult ResolveRecordedShaders(D3D12PipelineCompileJob& job, bool waitForShaders);
 
 	std::shared_ptr<class D3D12PipelineDiskCache> m_diskCache; // driver cache of the running title, opened on first use
 	std::unique_ptr<class D3D12PipelineRecordFile> m_recordFile; // descriptions of the pipelines the title used
@@ -116,8 +122,12 @@ private:
 	uint64 m_scene = 0;
 	std::vector<uint32> m_sceneOrder; // record indices of the scene's pipelines still to be queued
 	size_t m_sceneNext = 0;
+	std::shared_ptr<std::atomic<uint32>> m_sceneFinished;
+	uint32 m_sceneSubmitted = 0; // cumulative, so a new scene also accounts for old jobs still in flight
 	std::chrono::steady_clock::time_point m_startupWindowEnd{};
 	std::unordered_map<uint64, ComPtr<ID3D12PipelineState>> m_internalPipelines;
+	// one generated RECT emulation GS per exact PS-input signature, shared by all fixed-function PSO variants
+	std::unordered_map<std::string, std::unique_ptr<RendererShaderD3D12>> m_rectEmulationShaders;
 	// how long draws waited for async pipelines in the current window (see GetOrCreate)
 	std::chrono::steady_clock::time_point m_waitWindowStart{};
 	std::chrono::milliseconds m_waitedInWindow{ 0 };

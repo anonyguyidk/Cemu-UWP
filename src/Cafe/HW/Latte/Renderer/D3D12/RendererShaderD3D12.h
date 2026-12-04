@@ -45,8 +45,8 @@ public:
 
 private:
 	void CompileInternal();
-	bool LoadFromCache();
-	void StoreInCache();
+	bool LoadFromCache(uint64& h1, uint64& h2, bool& keyValid);
+	void StoreInCache(uint64 h1, uint64 h2, bool keyValid);
 
 	std::string m_glslCode;
 	std::vector<uint8> m_bytecode;

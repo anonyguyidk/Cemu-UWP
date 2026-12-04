@@ -3,9 +3,11 @@
 #include "Cemu/FileCache/FileCache.h"
 #include "util/helpers/helpers.h"
 #include "Cafe/HW/Latte/Renderer/D3D12/D3D12ShaderTranslate.h"
+#include "Cafe/HW/Latte/Core/Latte.h"
 
+#include <chrono>
 #include <fstream>
-
+#include <mutex>
 #include <thread>
 
 extern std::atomic_int g_compiled_shaders_total;
@@ -88,19 +90,31 @@ public:
 		while (m_threadsActive.load(std::memory_order::relaxed))
 		{
 			m_queueCount.decrementWithWait();
-			m_queueMutex.lock();
+			std::unique_lock lock(m_queueMutex);
 			if (m_queue.empty())
+				continue;
+			// FXC/DXC and their intermediate HLSL/SPIR-V can use substantial memory. Match the pipeline queue's
+			// pressure limits so shader and pipeline compilation don't each run six workers near the Xbox's 5 GB limit.
+			// The semaphore has no timed wait, so put the count back and poll while all permitted workers are busy.
+			const int pressure = LatteTC_GetMemoryPressure();
+			const uint32 maxBusy = pressure >= 2 ? 1 : (pressure == 1 ? 2 : 0xFFFFFFFF);
+			if (m_busyThreads >= maxBusy)
 			{
-				m_queueMutex.unlock();
+				m_queueCount.increment();
+				lock.unlock();
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
 				continue;
 			}
 			RendererShaderD3D12* job = m_queue.front();
 			m_queue.pop_front();
 			job->m_compilationState.setValue(RendererShaderD3D12::COMPILATION_STATE::COMPILING);
-			m_queueMutex.unlock();
+			m_busyThreads++;
+			lock.unlock();
 			job->CompileInternal();
 			++g_compiled_shaders_async;
 			job->m_compilationState.setValue(RendererShaderD3D12::COMPILATION_STATE::DONE);
+			lock.lock();
+			m_busyThreads--;
 		}
 	}
 
@@ -113,6 +127,7 @@ public:
 private:
 	std::vector<HANDLE> m_threads;
 	std::atomic<bool> m_threadsActive{ false };
+	uint32 m_busyThreads = 0; // guarded by m_queueMutex
 } s_shaderD3D12ThreadPool;
 
 void RendererShaderD3D12::Init()
@@ -147,13 +162,13 @@ RendererShaderD3D12::~RendererShaderD3D12()
 		m_compilationState.waitUntilValue(COMPILATION_STATE::DONE);
 }
 
-bool RendererShaderD3D12::LoadFromCache()
+bool RendererShaderD3D12::LoadFromCache(uint64& h1, uint64& h2, bool& keyValid)
 {
 	if (!s_bytecodeCache || !m_isGameShader || m_isGfxPackShader)
 		return false;
-	uint64 h1, h2;
 	GenerateShaderPrecompiledCacheFilename(m_type, m_baseHash, m_auxHash, h1, h2);
 	_MixSourceIntoKey(m_glslCode, h1, h2);
+	keyValid = true;
 	std::vector<uint8> data;
 	if (!s_bytecodeCache->GetFile({ h1, h2 }, data))
 		return false;
@@ -173,13 +188,15 @@ bool RendererShaderD3D12::LoadFromCache()
 	return true;
 }
 
-void RendererShaderD3D12::StoreInCache()
+void RendererShaderD3D12::StoreInCache(uint64 h1, uint64 h2, bool keyValid)
 {
 	if (!s_bytecodeCache || !m_isGameShader || m_isGfxPackShader || m_bytecode.empty())
 		return;
-	uint64 h1, h2;
-	GenerateShaderPrecompiledCacheFilename(m_type, m_baseHash, m_auxHash, h1, h2);
-	_MixSourceIntoKey(m_glslCode, h1, h2);
+	if (!keyValid)
+	{
+		GenerateShaderPrecompiledCacheFilename(m_type, m_baseHash, m_auxHash, h1, h2);
+		_MixSourceIntoKey(m_glslCode, h1, h2);
+	}
 	CacheHeader header{};
 	header.magic = kBytecodeCacheMagic;
 	header.version = kBytecodeCacheVersion;
@@ -213,7 +230,9 @@ static void _DumpPickShaderHLSL(D3D12Const::Stage stage, uint64 baseHash, uint64
 void RendererShaderD3D12::CompileInternal()
 {
 	_DumpPickShaderHLSL(GetStage(), m_baseHash, m_auxHash, m_glslCode);
-	if (LoadFromCache())
+	uint64 cacheH1 = 0, cacheH2 = 0;
+	bool cacheKeyValid = false;
+	if (LoadFromCache(cacheH1, cacheH2, cacheKeyValid))
 	{
 		m_glslCode.clear();
 		m_glslCode.shrink_to_fit();
@@ -231,7 +250,7 @@ void RendererShaderD3D12::CompileInternal()
 		return;
 	}
 
-	StoreInCache();
+	StoreInCache(cacheH1, cacheH2, cacheKeyValid); // LoadFromCache already hashed the GLSL on a cache miss
 	if (!s_isLoadingShaders && m_isGameShader)
 		++g_compiled_shaders_total;
 	m_glslCode.clear();
