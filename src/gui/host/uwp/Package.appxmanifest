@@ -8,14 +8,14 @@
 
   <!-- Publisher must match the subject of the certificate the package is signed with (see .github/workflows) -->
   <Identity
-    Name="CemuUWP.Unofficial"
+    Name="CemuUWP.HayulBuild"
     Publisher="CN=CemuUWP"
     Version="0.1.0.0" />
 
-  <mp:PhoneIdentity PhoneProductId="6c1c7a7e-0c51-4bd3-9a23-2f0c6c1b7e11" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
+  <mp:PhoneIdentity PhoneProductId="8cf66a1d-8748-54fb-a27c-bc25b5cbe199" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
 
   <Properties>
-    <DisplayName>Cemu UWP</DisplayName>
+    <DisplayName>Cemu UWP HayulBuild</DisplayName>
     <PublisherDisplayName>Cemu UWP (unofficial)</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -32,7 +32,7 @@
   <Applications>
     <Application Id="App" Executable="$targetnametoken$.exe" EntryPoint="Cemu.App">
       <uap:VisualElements
-        DisplayName="Cemu UWP"
+        DisplayName="Cemu UWP HayulBuild"
         Description="Unofficial UWP build of the Cemu Wii U emulator with a Direct3D 12 renderer. Not affiliated with Nintendo."
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"
